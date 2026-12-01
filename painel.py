@@ -179,11 +179,15 @@ def grafico_temporal(
             s = sub[sub["estacao"] == est.nome]
             if s.empty:
                 continue
+            nome_traco = est.nome
+            if parametro == "ChuvaTotal":
+                # Total registrado na legenda: grafico em zero passa a ler "sem chuva registrada", nao "falha"
+                nome_traco = f"{est.nome} ({fmt_br(s[parametro].sum(), 1)} {p.unidade} registrados)"
             fig.add_trace(go.Scatter(
                 x=s["TIMESTAMP"],
                 y=s[parametro],
                 mode="lines",
-                name=est.nome,
+                name=nome_traco,
                 line=dict(color=est.cor, width=2),
                 hovertemplate=f"<b>{est.nome}</b><br>%{{x|%d/%m %H:%M}}<br>%{{y:.2f}} {p.unidade}<extra></extra>",
             ))
@@ -223,6 +227,8 @@ def grafico_temporal(
     titulo = f"{p.rotulo}"
     if p.unidade:
         titulo += f" ({p.unidade})"
+    if parametro == "ChuvaTotal" and estacao_nome:
+        titulo += f" · total registrado no período: {fmt_br(sub[parametro].sum(), 1)} {p.unidade}"
     fig.update_layout(
         title=titulo,
         height=320,
@@ -349,7 +355,7 @@ with st.sidebar.expander("Sobre os dados", expanded=False):
     )
 
 st.sidebar.caption("CBH Medio Paraiba do Sul")
-st.sidebar.caption(f"Atualizado em maio/{agora().year}")
+st.sidebar.caption("Atualizado em novembro/2026")
 
 
 # =============================================================================
@@ -369,6 +375,10 @@ if erro_carga:
 if pagina == "Visao Geral":
     st.title("Monitoramento qualitativo do Medio Paraiba do Sul")
     st.caption("3 estacoes em tempo real · Limites: CONAMA 357/2005 - Aguas doces Classe II")
+    st.caption(
+        "Dados brutos, transmitidos automaticamente e sujeitos a oscilações e atualizações. "
+        "A comparação com a Classe II é indicativa; leia o aviso de uso dos dados na página Sobre."
+    )
 
     # KPI por estacao
     col1, col2, col3 = st.columns(3)
@@ -847,6 +857,21 @@ elif pagina == "Sobre":
         > destinadas, dentre outros usos, ao **abastecimento humano apos tratamento convencional**.
         > Parametros sem limite numerico fixo na resolucao (Cond, ORP, Temperatura) sao exibidos
         > como informativos e podem indicar tendencias antes que parametros regulados sejam excedidos.
+        """
+    )
+
+    st.divider()
+
+    st.subheader("Aviso de uso dos dados")
+    st.markdown(
+        """
+        Os dados exibidos são brutos: saem dos dataloggers a cada 5 minutos e passam apenas por um
+        controle primário de plausibilidade, sem validação laboratorial. Os valores podem oscilar e
+        ser atualizados ou revistos posteriormente.
+
+        A comparação com os limites da Resolução CONAMA 357/2005 para águas doces Classe II é
+        indicativa. Antes de qualquer uso normativo, verifique o enquadramento aplicável ao trecho
+        do rio. Excedência ao referencial não constitui enquadramento nem caracterização de infração.
         """
     )
 

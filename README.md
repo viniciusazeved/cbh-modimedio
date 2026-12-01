@@ -1,7 +1,8 @@
 # MODIMEDIO — Painel de Monitoramento Qualitativo em Tempo Real
 
 Painel Streamlit que consolida em tempo real os dados de **3 sondas multiparâmetro**
-instaladas em ETAs do **Comitê de Bacia Hidrográfica do Médio Paraíba do Sul (CBH-MPS)**.
+instaladas na calha do rio Paraíba do Sul, em Resende, Volta Redonda e Paraíba do Sul, no âmbito do
+**Comitê de Bacia Hidrográfica do Médio Paraíba do Sul (CBH-MPS)**.
 
 Telemetria a cada 5 minutos via dataloggers Campbell CR300 → FTPS do SIGA-AGEVAP →
 parser TOA5 → painel em Streamlit + Folium + Plotly.
@@ -16,9 +17,10 @@ Limites de qualidade: **CONAMA 357/2005 — águas doces Classe II**.
 | P2     | Estação Resende         | Resende            | Água das Agulhas Negras  |
 | P3     | Estação Paraíba do Sul  | Paraíba do Sul     | Águas da Condessa        |
 
-> As sondas ficam na calha do rio Paraíba do Sul. Cada estação é identificada pelo município; a ETA
-> vizinha (Belmonte, Toyota e Principal) é só referência de localização e aparece apenas no campo SITE do
-> shapefile, usado na junção (`site_shp` em `stations.py`).
+> As sondas ficam na calha do rio Paraíba do Sul. O painel identifica cada estação pelo município; a ETA
+> vizinha (Belmonte, Toyota e Principal) é só referência de localização e entra apenas no campo SITE do
+> shapefile, usado na junção (`site_shp` em `stations.py`). Os arquivos TOA5 brutos oferecidos para
+> download mantêm o cabeçalho original gravado no datalogger.
 
 > A correspondência P1↔Belmonte vem do cabeçalho TOA5 do `.dat`.
 > P2 e P3 estão como genéricos no FTP; o mapeamento (P2 = Resende, P3 = Paraíba do Sul) foi confirmado pelo técnico do CBH-MPS.
@@ -64,7 +66,7 @@ Painel sobe em http://localhost:8501.
 - **Visão Geral.** KPIs por estação, mapa Folium com pontos coloridos por status,
   resumo CONAMA Classe II e gráficos das últimas 24h dos 6 parâmetros qualitativos.
 - **Por Estação.** Detalhamento completo por estação: KPIs, série temporal por janela
-  (24h / 3d / 7d / tudo), abas de qualidade, meteorologia, violações CONAMA e tabela bruta.
+  (24h / 3d / 7d / tudo), abas de qualidade, meteorologia, excedências Classe II e tabela bruta.
 - **Comparativo entre Estações.** Sobreposição temporal das 3 estações para um parâmetro
   selecionado, com banda CONAMA e estatísticas (n, min, max, média, mediana).
 - **Sobre.** Glossário CONAMA 357/2005 e descrição das estações.
@@ -103,7 +105,7 @@ Ver [`DEPLOY_SERVIDOR.md`](DEPLOY_SERVIDOR.md).
 | `Cond`             | Condutividade Elétrica    | µS/cm   | informativo      |
 | `ORP`              | Potencial Redox           | mV      | informativo      |
 | `Prof`             | Profundidade da sonda     | m       | operacional      |
-| `ChuvaTotal`       | Chuva acumulada           | mm      | meteorológico    |
+| `ChuvaTotal`       | Precipitação (total em 5 min) | mm  | meteorológico    |
 | `TempExt`          | Temperatura externa (ar)  | °C      | meteorológico    |
 | `UmidadeRelativa`  | Umidade relativa do ar    | %       | meteorológico    |
 | `Alimentacao`      | Tensão do datalogger      | V       | 11–15 (saudável) |

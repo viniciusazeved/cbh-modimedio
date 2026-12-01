@@ -110,11 +110,11 @@ PARAMETROS = [
     ),
     Parametro(
         chave="ChuvaTotal",
-        rotulo="Chuva acumulada",
+        rotulo="Precipitação",
         unidade="mm",
         limite_min=None,
         limite_max=None,
-        descricao="Pluviosidade acumulada no intervalo de amostragem.",
+        descricao="Precipitação total em cada intervalo de 5 minutos.",
         cor_grafico="#1f77b4",
     ),
     Parametro(
