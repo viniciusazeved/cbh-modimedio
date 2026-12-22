@@ -11,6 +11,7 @@ Formato:
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 
 import pandas as pd
@@ -18,12 +19,14 @@ import pandas as pd
 
 def ler_toa5(caminho: str | Path) -> pd.DataFrame:
     """Le um arquivo .dat TOA5 e devolve DataFrame com colunas tipadas."""
-    caminho = Path(caminho)
+    # A ultima linha pode vir pela metade se o arquivo foi baixado durante a gravacao: so entra linha completa.
+    conteudo = Path(caminho).read_bytes()
+    conteudo = conteudo[: conteudo.rfind(b"\n") + 1]
 
     # Linha 2 do TOA5 contem os nomes (header=1, com skiprows da linha 0).
     # As linhas 3 e 4 sao unidades e tipos - puladas.
     df = pd.read_csv(
-        caminho,
+        io.BytesIO(conteudo),
         skiprows=[0, 2, 3],
         header=0,
         encoding="latin-1",

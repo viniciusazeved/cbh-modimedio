@@ -1,43 +1,68 @@
 """
 Painel de Monitoramento Qualitativo em Tempo Real
-Comite de Bacia Hidrografica do Medio Paraiba do Sul (CBH-MPS)
+Comitê de Bacia Hidrográfica do Médio Paraíba do Sul (CBH-MPS)
 
-Streamlit + Plotly + Folium
+Streamlit + Plotly + Folium. Regras de classe em limites.py e stations.py; filtro, nível e
+alerta em qualidade.py; cores, cartões, gráficos e mapa em visual.py.
 """
 
 from __future__ import annotations
 
-import time
-from datetime import timedelta
-from pathlib import Path
-
 import io
-import json
+import time
 import zipfile
+from datetime import timedelta
 
-import folium
 import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
 import streamlit as st
 import streamlit.components.v1 as components
 from streamlit_folium import st_folium
 
-import limites
 import loader
-from tempo import agora
+import qualidade
+import visual
+from ftp_client import CACHE_DIR
 from limites import (
+    CLASSES,
     PARAMETROS,
     PARAMS_AUX,
+    PARAMS_COM_LIMITE,
     PARAMS_POR_CHAVE,
     PARAMS_QUALIDADE,
-    status_classe_ii,
+    classe_de_comparacao,
+    limites_da_classe,
 )
-from stations import ESTACOES, ESTACOES_POR_CODIGO
+from stations import ESTACOES
+from tempo import agora
+
+VISAO_GERAL, POR_UMR, COMPARATIVO, SOBRE = "Visão Geral", "Por UMR", "Comparativo entre UMR", "Sobre"
+
+JANELAS = {
+    "Últimas 24 h": timedelta(days=1),
+    "Últimos 3 dias": timedelta(days=3),
+    "Últimos 7 dias": timedelta(days=7),
+    "Tudo": None,
+}
+
+RECARGA = timedelta(minutes=5)
+
+
+def coluna_numerica(rotulo: str | None = None):
+    """Coluna de tabela com o separador decimal do idioma do navegador, como no resto da página."""
+    return st.column_config.NumberColumn(rotulo, format="localized")
+
+
+# Nomes na tabela de leituras; os arquivos para baixar mantêm os nomes gravados pelo datalogger.
+COLUNAS_DA_TABELA = {
+    "TIMESTAMP": st.column_config.DatetimeColumn("Data e hora", format="DD/MM/YYYY HH:mm"),
+    "RECORD": "Registro",
+    "Temp_Logger": coluna_numerica("Temperatura do datalogger (°C)"),
+    **{p.chave: coluna_numerica(p.rotulo_unidade) for p in PARAMETROS},
+}
 
 
 # =============================================================================
-# CONFIG
+# CONFIGURAÇÃO
 # =============================================================================
 
 st.set_page_config(
@@ -46,224 +71,71 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+st.markdown(visual.CSS, unsafe_allow_html=True)
 
-# Sem .git aqui ainda — barrar a animacao de balao do streamlit
-st.markdown(
-    """
-    <style>
-    .block-container {padding-top: 1.4rem; padding-bottom: 1rem;}
-    [data-testid="stMetricValue"] {font-size: 1.6rem;}
-    .status-conforme {color:#198754; font-weight:600;}
-    .status-naoconforme {color:#dc3545; font-weight:600;}
-    .status-semdado {color:#6c757d; font-weight:600;}
-    .status-semlimite {color:#0d6efd; font-weight:600;}
-    .status-suspeito {color:#fd7e14; font-weight:600;}
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+inicio_da_execucao = time.monotonic()
+instante = agora()
 
 
-# =============================================================================
-# UTILS
-# =============================================================================
-
-CORES_STATUS = {
-    "conforme": "#198754",
-    "nao conforme": "#dc3545",
-    "suspeito": "#fd7e14",
-    "sem dado": "#6c757d",
-    "sem limite": "#0d6efd",
-}
-
-
-def fmt_br(valor, decimais=2):
-    if valor is None or pd.isna(valor):
-        return "—"
-    s = f"{valor:,.{decimais}f}"
-    return s.replace(",", "X").replace(".", ",").replace("X", ".")
-
-
-def status_geral_estacao(df_estacao: pd.DataFrame) -> str:
-    """Avalia a ultima leitura de cada parametro qualitativo da CONAMA Classe II."""
-    if df_estacao.empty:
-        return "sem dado"
-    qual = [c for c in PARAMS_QUALIDADE if PARAMS_POR_CHAVE[c].limite_min is not None or PARAMS_POR_CHAVE[c].limite_max is not None]
-    statuses = []
-    for col in qual:
-        if col not in df_estacao.columns:
-            continue
-        sub = df_estacao.dropna(subset=[col])
-        if sub.empty:
-            continue
-        valor = sub.iloc[-1][col]
-        statuses.append(status_classe_ii(col, valor))
-    if not statuses:
-        return "sem dado"
-    if "nao conforme" in statuses:
-        return "nao conforme"
-    if "conforme" in statuses:
-        return "conforme"
-    return "sem dado"
-
-
-def status_card_estacao(df_estacao: pd.DataFrame) -> tuple[str, str, pd.Timestamp | None]:
-    """
-    Devolve (chip_label, cor, ts_ultima_leitura_sonda).
-    Considera 'sonda inativa' se a ultima leitura valida de qualquer parametro
-    qualitativo for mais antiga que 2 horas.
-    """
-    if df_estacao.empty:
-        return ("SEM DADO", CORES_STATUS["sem dado"], None)
-
-    sonda_cols = [c for c in PARAMS_QUALIDADE if c in df_estacao.columns]
-    df_sonda = df_estacao.dropna(subset=sonda_cols, how="all") if sonda_cols else pd.DataFrame()
-    ts_sonda = df_sonda["TIMESTAMP"].iloc[-1] if len(df_sonda) else None
-
-    if ts_sonda is None or pd.isna(ts_sonda):
-        return ("SEM LEITURA DA SONDA", CORES_STATUS["sem dado"], None)
-
-    if (agora() - ts_sonda) > timedelta(hours=2):
-        return (f"SONDA INATIVA {horas_atras(ts_sonda).upper()}", CORES_STATUS["suspeito"], ts_sonda)
-
-    status = status_geral_estacao(df_estacao)
-    return (status.upper(), CORES_STATUS[status], ts_sonda)
-
-
-def horas_atras(timestamp: pd.Timestamp) -> str:
-    if pd.isna(timestamp):
-        return "—"
-    delta = agora() - timestamp
-    if delta < timedelta(minutes=1):
-        return "agora"
-    if delta < timedelta(hours=1):
-        return f"ha {int(delta.total_seconds() // 60)} min"
-    if delta < timedelta(days=1):
-        return f"ha {int(delta.total_seconds() // 3600)} h"
-    return f"ha {delta.days} dias"
-
-
-def grafico_temporal(
-    df: pd.DataFrame,
-    parametro: str,
-    estacao_nome: str | None = None,
-    incluir_banda: bool = True,
-):
-    """Grafico de linha temporal com banda de limite CONAMA Classe II quando disponivel."""
-    p = PARAMS_POR_CHAVE.get(parametro)
-    if p is None or parametro not in df.columns:
-        return None
-
-    if estacao_nome:
-        sub = df[df["estacao"] == estacao_nome]
-    else:
-        sub = df
-
-    sub = sub.dropna(subset=[parametro])
-    if sub.empty:
-        return None
-
-    fig = go.Figure()
-
-    if estacao_nome:
-        fig.add_trace(go.Scatter(
-            x=sub["TIMESTAMP"],
-            y=sub[parametro],
-            mode="lines",
-            name=f"{p.rotulo}",
-            line=dict(color=p.cor_grafico, width=2),
-            hovertemplate=f"%{{x|%d/%m %H:%M}}<br>{p.rotulo}: %{{y:.2f}} {p.unidade}<extra></extra>",
-        ))
-    else:
-        for est in ESTACOES:
-            s = sub[sub["estacao"] == est.nome]
-            if s.empty:
-                continue
-            nome_traco = est.nome
-            if parametro == "ChuvaTotal":
-                # Total registrado na legenda: grafico em zero passa a ler "sem chuva registrada", nao "falha"
-                nome_traco = f"{est.nome} ({fmt_br(s[parametro].sum(), 1)} {p.unidade} registrados)"
-            fig.add_trace(go.Scatter(
-                x=s["TIMESTAMP"],
-                y=s[parametro],
-                mode="lines",
-                name=nome_traco,
-                line=dict(color=est.cor, width=2),
-                hovertemplate=f"<b>{est.nome}</b><br>%{{x|%d/%m %H:%M}}<br>%{{y:.2f}} {p.unidade}<extra></extra>",
-            ))
-
-    if incluir_banda and (p.limite_min is not None or p.limite_max is not None):
-        if p.limite_min is not None:
-            fig.add_hline(
-                y=p.limite_min,
-                line_dash="dash",
-                line_color="#dc3545",
-                annotation_text=f"Min CONAMA: {p.limite_min}",
-                annotation_position="top right",
-            )
-        if p.limite_max is not None:
-            fig.add_hline(
-                y=p.limite_max,
-                line_dash="dash",
-                line_color="#dc3545",
-                annotation_text=f"Max CONAMA: {p.limite_max}",
-                annotation_position="bottom right",
-            )
-
-        # Sombrear faixa fora do conforme
-        ymin_data = sub[parametro].min()
-        ymax_data = sub[parametro].max()
-        if p.limite_max is not None and ymax_data > p.limite_max:
-            fig.add_hrect(
-                y0=p.limite_max, y1=max(ymax_data, p.limite_max) * 1.05,
-                fillcolor="rgba(220,53,69,0.08)", line_width=0,
-            )
-        if p.limite_min is not None and ymin_data < p.limite_min:
-            fig.add_hrect(
-                y0=min(ymin_data, p.limite_min) * 0.95, y1=p.limite_min,
-                fillcolor="rgba(220,53,69,0.08)", line_width=0,
-            )
-
-    titulo = f"{p.rotulo}"
-    if p.unidade:
-        titulo += f" ({p.unidade})"
-    if parametro == "ChuvaTotal" and estacao_nome:
-        titulo += f" · total registrado no período: {fmt_br(sub[parametro].sum(), 1)} {p.unidade}"
-    fig.update_layout(
-        title=titulo,
-        height=320,
-        hovermode="x unified",
-        margin=dict(l=10, r=10, t=50, b=10),
-        xaxis_title="Data/Hora",
-        yaxis_title=p.unidade or p.rotulo,
-        legend=dict(orientation="h", y=-0.18),
-    )
-    return fig
+@st.fragment(run_every=RECARGA)
+def recarga_automatica() -> None:
+    """Refaz a página a cada 5 minutos com a tela aberta: leitura nova e alerta entram sem clique."""
+    if time.monotonic() - inicio_da_execucao > RECARGA.total_seconds() / 2:
+        st.rerun()
 
 
 # =============================================================================
 # CARGA
 # =============================================================================
 
-if "atualizacoes" not in st.session_state:
-    st.session_state.atualizacoes = 0
-    st.session_state.ultima_atualizacao = agora()
+with st.spinner("Carregando as leituras das UMR..."):
+    carga = loader.carregar_dados_estacoes()
+    df_pontos = loader.pontos_com_estacoes()
 
-with st.spinner("Baixando dados das estacoes via FTPS..."):
-    try:
-        df_full, metadados = loader.carregar_dados_estacoes(_ttl_token=st.session_state.atualizacoes)
-        df_pontos = loader.pontos_com_estacoes()
-        erro_carga = None
-    except Exception as e:
-        df_full = pd.DataFrame()
-        metadados = {}
-        df_pontos = pd.DataFrame()
-        erro_carga = str(e)
+df_bruto, df_filtrado = carga["dados"], carga["filtrado"]
+
+# Fim das janelas de gráfico e de percentual: agora ou, sem coleta, a última leitura recebida.
+ate_agora = carga["ao_vivo"] or df_bruto.empty
+fim_da_serie = instante if ate_agora else df_bruto["TIMESTAMP"].max()
+rotulo_da_janela = "Janela:" if ate_agora else f"Janela até {fim_da_serie.strftime('%d/%m/%Y às %H:%M')}:"
+filtrado_por_umr = {e.codigo: df_filtrado[df_filtrado["codigo"] == e.codigo] for e in ESTACOES}
+
+# Nível e alerta usam sempre a série filtrada, com ou sem o filtro ligado nos gráficos.
+situacoes = {e.codigo: qualidade.avaliar_unidade(filtrado_por_umr[e.codigo], e.classe, instante) for e in ESTACOES}
+
+
+def recortar(df: pd.DataFrame, janela: str) -> pd.DataFrame:
+    """Leituras da janela, sem a do instante inicial: a mesma conta do percentual de conformidade."""
+    duracao = JANELAS[janela]
+    return df if duracao is None else df[df["TIMESTAMP"] > fim_da_serie - duracao]
+
+
+def limites_do_periodo(df: pd.DataFrame, janela: str) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Início e fim da janela; em "Tudo", o período com telemetria da unidade."""
+    duracao = JANELAS[janela]
+    if duracao is not None:
+        return fim_da_serie - duracao, fim_da_serie
+    return df["TIMESTAMP"].min() - qualidade.INTERVALO, df["TIMESTAMP"].max()
 
 
 # =============================================================================
-# SIDEBAR
+# BARRA LATERAL
 # =============================================================================
+
+def zip_dat_brutos() -> bytes:
+    """Empacota os .dat brutos da última coleta num ZIP em memória."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for est in ESTACOES:
+            arquivo = CACHE_DIR / est.arquivo_dat
+            if arquivo.exists():
+                zf.write(arquivo, arcname=est.arquivo_dat)
+    return buf.getvalue()
+
+
+def csv(df: pd.DataFrame) -> bytes:
+    return df.to_csv(index=False).encode("utf-8-sig")
+
 
 st.sidebar.image("logo/LOGO - CBH MPS_colorida.png", width=180)
 st.sidebar.title("MODIMEDIO")
@@ -271,16 +143,10 @@ st.sidebar.caption("Monitoramento qualitativo em tempo real")
 st.sidebar.markdown("**CBH-MPS · GT SIGA**")
 st.sidebar.divider()
 
-pagina = st.sidebar.radio(
-    "Navegacao",
-    ["Visao Geral", "Por Estacao", "Comparativo entre Estacoes", "Sobre"],
-    index=0,
-)
+pagina = st.sidebar.radio("Navegação", [VISAO_GERAL, POR_UMR, COMPARATIVO, SOBRE], index=0)
 
-# Scroll-to-top quando mudar de pagina (resolve problema de abrir no meio da pagina)
-if "pagina_anterior" not in st.session_state:
-    st.session_state.pagina_anterior = pagina
-if st.session_state.pagina_anterior != pagina:
+# Volta ao topo ao mudar de página (sem isso, a página nova abre na rolagem da anterior)
+if st.session_state.setdefault("pagina_anterior", pagina) != pagina:
     st.session_state.pagina_anterior = pagina
     components.html(
         """
@@ -298,582 +164,463 @@ if st.session_state.pagina_anterior != pagina:
 
 st.sidebar.divider()
 
-if st.sidebar.button("Atualizar dados agora", width="stretch"):
-    loader.forcar_atualizacao()
-    st.session_state.atualizacoes += 1
-    st.session_state.ultima_atualizacao = agora()
-    st.rerun()
+filtro_ligado = st.sidebar.toggle(
+    "Filtrar picos isolados",
+    value=True,
+    help="Retira dos gráficos, das tabelas e dos percentuais a leitura que salta em relação às vizinhas e volta ao "
+    "patamar em até 10 minutos. Subidas que persistem, como as de chuva, continuam; em período de turbidez agitada, "
+    "picos curtos podem permanecer. O status e o alerta usam sempre a série filtrada. Os arquivos da seção Baixar "
+    "dados não passam pelo filtro.",
+)
+df_vis = df_filtrado if filtro_ligado else df_bruto
 
-st.sidebar.caption(f"Cache atualizado: {st.session_state.ultima_atualizacao.strftime('%d/%m/%Y %H:%M')}")
-st.sidebar.caption("Re-coleta automatica a cada 5 min (TTL do cache).")
+# Por callback, e não por st.rerun(): a página é refeita inteira, e a unidade e a janela escolhidas ficam.
+st.sidebar.button("Atualizar dados agora", width="stretch", on_click=loader.forcar_atualizacao)
+
+momento_coleta = carga["coletado_em"].strftime("%d/%m/%Y %H:%M")
+if carga["ao_vivo"]:
+    st.sidebar.caption(f"Coleta: {momento_coleta}, refeita a cada 5 min.")
+else:
+    st.sidebar.caption(f"Última tentativa de coleta: {momento_coleta}. Nova tentativa a cada 5 min.")
 
 st.sidebar.divider()
 
-
-def _zip_dat_brutos() -> bytes:
-    """Empacota os 3 .dat brutos do cache num ZIP em memoria."""
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for est in ESTACOES:
-            arq = Path("data/cache") / est.arquivo_dat
-            if arq.exists():
-                zf.write(arq, arcname=est.arquivo_dat)
-    return buf.getvalue()
-
-
 with st.sidebar.expander("Baixar dados", expanded=False):
-    st.caption("Arquivos brutos vindos do FTP do SIGA-AGEVAP (formato TOA5).")
-
-    st.download_button(
-        label="ZIP - 3 estacoes (.dat brutos)",
-        data=_zip_dat_brutos(),
-        file_name=f"modimedio_dat_{agora().strftime('%Y%m%d_%H%M')}.zip",
-        mime="application/zip",
-        width="stretch",
-        help="Empacota Dados_Estacao_P1/P2/P3.dat (cache local da ultima coleta)",
-    )
-
-    if not df_full.empty:
-        csv_full = df_full.to_csv(index=False).encode("utf-8-sig")
+    if df_bruto.empty:
+        st.caption("Os arquivos ficam disponíveis aqui assim que a coleta for concluída.")
+    else:
+        carimbo = instante.strftime("%Y%m%d_%H%M")
+        st.caption("Leituras das três UMR, sem o filtro de picos.")
         st.download_button(
-            label="CSV consolidado (3 estacoes)",
-            data=csv_full,
-            file_name=f"modimedio_consolidado_{agora().strftime('%Y%m%d_%H%M')}.csv",
+            label="ZIP, arquivos .dat originais",
+            data=zip_dat_brutos,
+            file_name=f"modimedio_dat_{carimbo}.zip",
+            mime="application/zip",
+            width="stretch",
+            help="Arquivos TOA5 das três UMR, como saem dos dataloggers",
+        )
+        st.download_button(
+            label="CSV consolidado das três UMR",
+            data=lambda: csv(df_bruto),
+            file_name=f"modimedio_consolidado_{carimbo}.csv",
             mime="text/csv",
             width="stretch",
-            help="Tabela longa com todas as 3 estacoes e colunas de metadados",
+            help="Uma linha por leitura, depois do controle de plausibilidade",
         )
 
 with st.sidebar.expander("Sobre os dados", expanded=False):
     st.markdown(
         """
-        - Dados de **3 sondas multiparametro** instaladas na calha do rio Paraíba do Sul, em Resende, Volta Redonda e Paraíba do Sul.
-        - Coleta a cada **5 minutos** via datalogger Campbell CR300.
-        - Transmissao para FTP do SIGA-AGEVAP.
-        - Limites: **CONAMA 357/2005, Art. 15** (aguas doces Classe II).
+        - **Três sondas multiparâmetro** na calha do rio Paraíba do Sul, em Resende, Volta Redonda e Paraíba do Sul.
+        - Leitura a cada **5 minutos**, por datalogger Campbell CR300.
+        - Transmissão para o servidor do SIGA-AGEVAP.
+        - Classes e limites: **CONAMA 357/2005** (águas doces).
         """
     )
 
-st.sidebar.caption("CBH Medio Paraiba do Sul")
-st.sidebar.caption("Atualizado em novembro/2026")
+st.sidebar.caption("CBH Médio Paraíba do Sul")
+st.sidebar.caption("Atualizado em dezembro/2026")
 
 
 # =============================================================================
-# ERRO DE CARGA
+# AVISOS COMUNS ÀS PÁGINAS
 # =============================================================================
 
-if erro_carga:
-    st.error(f"Falha ao baixar dados do FTP: {erro_carga}")
-    st.info("Verifique credenciais em `.env` e conectividade com o servidor.")
-    st.stop()
+def aviso_de_coleta() -> None:
+    """Informa, sem termo técnico, quando a coleta automática não respondeu."""
+    if carga["ao_vivo"]:
+        return
+    if df_bruto.empty:
+        complemento = "A classe do rio e os limites continuam disponíveis para consulta."
+    else:
+        ultima = df_bruto["TIMESTAMP"].max().strftime("%d/%m/%Y às %H:%M")
+        complemento = f"Os gráficos e percentuais são de períodos encerrados em {ultima}, a última leitura recebida."
+    st.info(
+        f"A coleta automática está temporariamente indisponível. {complemento} "
+        "As leituras novas entram sozinhas assim que a conexão for restabelecida.",
+        icon=":material/sync:",
+    )
+
+
+def mostrar_alertas(estacoes) -> None:
+    """Alerta para o comitê, os municípios e as estações: mediana de 1 h abaixo da Classe 3."""
+    textos = [visual.texto_do_alerta(e, a) for e in estacoes for a in situacoes[e.codigo].alertas]
+    if textos:
+        st.error("\n\n".join([
+            "**Alerta de qualidade da água do rio**",
+            *textos,
+            "A Classe 3 é a menos exigente que a Resolução CONAMA 357/2005 destina ao abastecimento humano após "
+            "tratamento (art. 4º). Aviso automático e indicativo, sobre a água do rio antes da captação e do tratamento. "
+            "Não se refere à água distribuída à população.",
+        ]), icon=":material/warning:")
+    elif any(situacoes[e.codigo].nivel != qualidade.SEM_LEITURA for e in estacoes):
+        st.caption("Nenhum alerta em curso nas UMR com leitura recente.")
+
+
+def series_temporais(df: pd.DataFrame, chaves: list[str], estacoes) -> None:
+    """Um gráfico por parâmetro; os que não têm leitura na janela vão numa linha só."""
+    ausentes = []
+    for chave in chaves:
+        fig = visual.grafico_temporal(df, chave, estacoes)
+        if fig is None:
+            ausentes.append(PARAMS_POR_CHAVE[chave].rotulo)
+        else:
+            st.plotly_chart(fig, width="stretch", key=f"grafico_{chave}")
+    if ausentes:
+        st.caption(f"Sem leitura na janela selecionada: {', '.join(ausentes)}.")
 
 
 # =============================================================================
-# PAGINA: VISAO GERAL
+# PÁGINA: VISÃO GERAL
 # =============================================================================
 
-if pagina == "Visao Geral":
-    st.title("Monitoramento qualitativo do Medio Paraiba do Sul")
-    st.caption("3 estacoes em tempo real · Limites: CONAMA 357/2005 - Aguas doces Classe II")
+if pagina == VISAO_GERAL:
+    st.title("Monitoramento qualitativo do Médio Paraíba do Sul")
     st.caption(
-        "Dados brutos, transmitidos automaticamente e sujeitos a oscilações e atualizações. "
-        "A comparação com a Classe II é indicativa; leia o aviso de uso dos dados na página Sobre."
+        "Três unidades de monitoramento remoto (UMR) na calha do rio Paraíba do Sul, com leitura a cada 5 minutos. "
+        "Dados transmitidos automaticamente, sujeitos a oscilações e atualizações. A comparação com as classes da "
+        "Resolução CONAMA 357/2005 é indicativa; leia o aviso de uso dos dados na página Sobre."
+    )
+    aviso_de_coleta()
+    mostrar_alertas(ESTACOES)
+
+    periodo = "7 dias" if ate_agora else f"7 dias até {fim_da_serie.strftime('%d/%m')}"
+    cartoes = []
+    for est in ESTACOES:
+        df_est = df_vis[df_vis["codigo"] == est.codigo]
+        semana = {
+            c: qualidade.conformidade(df_est, c, est.classe, fim_da_serie - timedelta(days=7), fim_da_serie)
+            for c in PARAMS_COM_LIMITE
+        }
+        cartoes.append(visual.cartao_umr(est, situacoes[est.codigo], semana, instante, periodo))
+    st.html(visual.cartoes(cartoes))
+    st.caption(
+        "Mediana de 1 h: leituras da hora que termina na última recebida; define o status da unidade. 7 dias: parcela "
+        "das leituras do período que atende aos limites. OD: oxigênio dissolvido. Traço: sem leitura no período."
     )
 
-    # KPI por estacao
-    col1, col2, col3 = st.columns(3)
-    cols = [col1, col2, col3]
-    for col, est in zip(cols, ESTACOES):
-        df_est = df_full[df_full["codigo"] == est.codigo]
-        chip_label, chip_cor, ts_sonda = status_card_estacao(df_est)
-        sonda_inativa = ts_sonda is not None and pd.notna(ts_sonda) and (agora() - ts_sonda) > timedelta(hours=2)
-
-        # Ultima telemetria do datalogger (qualquer linha do .dat)
-        ult = df_est.dropna(subset=["TIMESTAMP"]).tail(1)
-        ts_logger = ult["TIMESTAMP"].iloc[0] if len(ult) else pd.NaT
-
-        # ultima leitura por parametro (com seu proprio timestamp)
-        ph_row = df_est.dropna(subset=["pH"]).tail(1)
-        od_row = df_est.dropna(subset=["OD"]).tail(1)
-        turb_row = df_est.dropna(subset=["Turb"]).tail(1)
-
-        with col:
-            st.subheader(est.nome)
-            st.caption(f"{est.municipio} · {est.operadora}")
-            st.markdown(
-                f"<span style='background:{chip_cor}20; color:{chip_cor}; padding:4px 10px; "
-                f"border-radius:6px; font-weight:600;'>● {chip_label}</span>",
-                unsafe_allow_html=True,
-            )
-            st.caption(
-                f"Datalogger: {ts_logger.strftime('%d/%m %H:%M') if pd.notna(ts_logger) else '—'} "
-                f"({horas_atras(ts_logger)})"
-            )
-            if pd.notna(ts_sonda):
-                cor_sonda = CORES_STATUS["suspeito"] if sonda_inativa else "#6c757d"
-                st.markdown(
-                    f"<span style='font-size:0.85em; color:{cor_sonda};'>"
-                    f"Sonda da agua: {ts_sonda.strftime('%d/%m %H:%M')} ({horas_atras(ts_sonda)})"
-                    f"</span>",
-                    unsafe_allow_html=True,
-                )
-            else:
-                st.markdown(
-                    "<span style='font-size:0.85em; color:#6c757d;'>"
-                    "Sonda da agua: sem leitura valida</span>",
-                    unsafe_allow_html=True,
-                )
-
-            sub_cols = st.columns(3)
-
-            def _kpi(coluna, label, row, col_chave, decimais):
-                with coluna:
-                    if len(row):
-                        valor = row[col_chave].iloc[0]
-                        ts = row["TIMESTAMP"].iloc[0]
-                        st.metric(label, fmt_br(valor, decimais))
-                        idade_h = (agora() - ts).total_seconds() / 3600
-                        cor_ts = CORES_STATUS["suspeito"] if idade_h > 2 else "#6c757d"
-                        st.markdown(
-                            f"<span style='font-size:0.75em; color:{cor_ts};'>"
-                            f"{ts.strftime('%d/%m %H:%M')}</span>",
-                            unsafe_allow_html=True,
-                        )
-                    else:
-                        st.metric(label, "—")
-                        st.markdown(
-                            "<span style='font-size:0.75em; color:#6c757d;'>sem leitura</span>",
-                            unsafe_allow_html=True,
-                        )
-
-            _kpi(sub_cols[0], "pH", ph_row, "pH", 2)
-            _kpi(sub_cols[1], "OD (mg/L)", od_row, "OD", 1)
-            _kpi(sub_cols[2], "Turb (NTU)", turb_row, "Turb", 1)
-
-    st.divider()
-
-    col_mapa, col_resumo = st.columns([2, 1])
-
+    col_mapa, col_legenda = st.columns([5, 3], gap="medium")
     with col_mapa:
-        st.subheader("Mapa de monitoramento")
-        st.caption("Bacia do Medio Paraiba do Sul. Cor do marcador = situacao na ultima leitura (CONAMA Classe II).")
-
-        if not df_pontos.empty:
-            centro_lat = df_pontos["lat"].mean()
-            centro_lon = df_pontos["lon"].mean()
-            m = folium.Map(location=[centro_lat, centro_lon], zoom_start=9, tiles="OpenStreetMap")
-
-            # Limite RH3 (Medio Paraiba do Sul) como camada de fundo
-            gdf_rh3 = loader.carregar_limite_rh3()
-            if gdf_rh3 is not None:
-                folium.GeoJson(
-                    gdf_rh3.to_json(),
-                    name="RH-III - Medio Paraiba do Sul",
-                    style_function=lambda _: {
-                        "color": "#0d6efd",
-                        "weight": 2.5,
-                        "fillColor": "#0d6efd",
-                        "fillOpacity": 0.07,
-                        "dashArray": "6, 4",
-                    },
-                    tooltip=folium.Tooltip("Regiao Hidrografica III - Medio Paraiba do Sul (RH3)"),
-                ).add_to(m)
-                # Ajusta enquadramento do mapa para a bacia inteira
-                xmin, ymin, xmax, ymax = gdf_rh3.total_bounds
-                m.fit_bounds([[ymin, xmin], [ymax, xmax]], padding=(20, 20))
-
-            for _, row in df_pontos.iterrows():
-                df_est = df_full[df_full["codigo"] == row["codigo"]]
-                chip_label, cor, ts_sonda = status_card_estacao(df_est)
-
-                # popup com mini-resumo
-                ph_val = df_est.dropna(subset=["pH"])["pH"].iloc[-1] if df_est["pH"].notna().any() else None
-                od_val = df_est.dropna(subset=["OD"])["OD"].iloc[-1] if df_est["OD"].notna().any() else None
-                turb_val = df_est.dropna(subset=["Turb"])["Turb"].iloc[-1] if df_est["Turb"].notna().any() else None
-
-                ts_str = ts_sonda.strftime('%d/%m %H:%M') if ts_sonda is not None and pd.notna(ts_sonda) else '—'
-                popup_html = f"""
-                <div style='font-family: sans-serif; min-width: 220px;'>
-                    <b style='font-size:1.05em;'>{row['nome']}</b><br>
-                    <span style='color:#666;'>{row['Municipio']} · {row['Concession']}</span><br>
-                    <hr style='margin:6px 0;'>
-                    <b>Status:</b> <span style='color:{cor};'>{chip_label}</span><br>
-                    <b>pH:</b> {fmt_br(ph_val, 2)}<br>
-                    <b>OD:</b> {fmt_br(od_val, 1)} mg/L<br>
-                    <b>Turbidez:</b> {fmt_br(turb_val, 1)} NTU<br>
-                    <span style='color:#666;font-size:0.85em;'>Sonda da agua: {ts_str}</span>
-                </div>
-                """
-                folium.CircleMarker(
-                    location=[row["lat"], row["lon"]],
-                    radius=12,
-                    popup=folium.Popup(popup_html, max_width=280),
-                    tooltip=row["nome"],
-                    color="white",
-                    weight=2,
-                    fill=True,
-                    fill_color=cor,
-                    fill_opacity=0.9,
-                ).add_to(m)
-
-                folium.Marker(
-                    location=[row["lat"], row["lon"]],
-                    icon=folium.DivIcon(
-                        html=f"<div style='font-size:11px;font-weight:600;color:#222;text-shadow:0 0 3px white;margin-left:14px;'>{row['nome']}</div>"
-                    ),
-                ).add_to(m)
-
-            st_folium(m, height=480, width=None, returned_objects=[])
-
-    with col_resumo:
-        st.subheader("Resumo CONAMA Classe II")
-        for est in ESTACOES:
-            df_est = df_full[df_full["codigo"] == est.codigo]
-            with st.expander(est.nome, expanded=True):
-                for chave in PARAMS_QUALIDADE:
-                    p = PARAMS_POR_CHAVE[chave]
-                    sub = df_est.dropna(subset=[chave])
-                    if sub.empty:
-                        st.markdown(f"**{p.rotulo}:** <span class='status-semdado'>sem dado</span>", unsafe_allow_html=True)
-                        continue
-                    valor = sub.iloc[-1][chave]
-                    status = status_classe_ii(chave, valor)
-                    cor = CORES_STATUS[status]
-                    st.markdown(
-                        f"**{p.rotulo}:** {fmt_br(valor, 2)} {p.unidade} "
-                        f"<span style='color:{cor}; font-weight:600;'>● {status}</span>",
-                        unsafe_allow_html=True,
-                    )
-
-    st.divider()
-
-    # Diagnostico operacional - cobertura por estacao/parametro
-    with st.expander("Diagnostico operacional das sondas (cobertura real por parametro)", expanded=False):
-        st.caption(
-            "Apos filtros de plausibilidade fisica (faixa esperada de cada parametro + zeros literais "
-            "tratados como sonda apagada), abaixo ficam os intervalos REAIS de leitura por sonda. "
-            "Util para identificar lacunas, calibracao errada e sondas fora d'agua."
+        st.subheader("Classe do rio e status do monitoramento")
+        st_folium(
+            visual.mapa(ESTACOES, df_pontos, situacoes, loader.carregar_rio(), loader.carregar_limite_rh3()),
+            height=520,
+            width=None,
+            returned_objects=[],
         )
-        df_diag = loader.diagnostico_operacional(df_full)
-        if not df_diag.empty:
-            df_diag_show = df_diag.copy()
-            df_diag_show["Inicio"] = df_diag_show["Inicio"].apply(
-                lambda x: x.strftime("%d/%m %H:%M") if pd.notna(x) else "—"
-            )
-            df_diag_show["Fim"] = df_diag_show["Fim"].apply(
-                lambda x: x.strftime("%d/%m %H:%M") if pd.notna(x) else "—"
-            )
-            df_diag_show.columns = ["Estacao", "Parametro", "N validos", "Inicio leituras", "Fim leituras", "Cobertura %"]
-            st.dataframe(df_diag_show, width="stretch", hide_index=True)
+    with col_legenda:
+        st.subheader("Como ler o mapa")
+        st.html(visual.legenda_mapa(ESTACOES))
         st.caption(
-            "**Faixas de plausibilidade aplicadas:** pH 4-11 · OD 0-14 mg/L · Turbidez 0-4000 NTU · "
-            "Temperatura 0-50 °C · Condutividade 0-2000 µS/cm · ORP -1000 a 1000 mV. "
-            "Valores fora dessas faixas sao mascarados como sem leitura, pois indicam erro de calibracao."
+            "A Classe 2 é a que a Resolução CONAMA 357/2005 adota, em regra, enquanto não há enquadramento aprovado "
+            "(art. 42). Detalhes na página Sobre."
         )
 
+    with st.expander("Diagnóstico operacional das sondas (cobertura por parâmetro)", expanded=False):
+        st.caption(
+            "Período com leitura de cada parâmetro depois do controle de plausibilidade, parcela da telemetria que ele "
+            "cobre e número de leituras retiradas pelo filtro de picos."
+        )
+        diagnostico = loader.diagnostico_operacional(df_bruto, df_filtrado)
+        for coluna in ("inicio", "fim"):
+            diagnostico[coluna] = [x.strftime("%d/%m/%Y %H:%M") if pd.notna(x) else "—" for x in diagnostico[coluna]]
+        diagnostico.columns = ["UMR", "Parâmetro", "Leituras", "Início", "Fim", "Cobertura (%)", "Retiradas pelo filtro"]
+        st.dataframe(
+            diagnostico, width="stretch", hide_index=True,
+            column_config={c: coluna_numerica() for c in ("Leituras", "Cobertura (%)", "Retiradas pelo filtro")},
+        )
+        st.caption("A faixa de plausibilidade de cada parâmetro está na página Sobre.")
+
     st.divider()
-
-    # Linha temporal - janela ajustavel
-    st.subheader("Serie temporal - parametros qualitativos")
-    janelas_home = {
-        "Ultimas 24h": timedelta(days=1),
-        "Ultimos 3 dias": timedelta(days=3),
-        "Ultimos 7 dias": timedelta(days=7),
-        "Tudo": None,
-    }
-    janela_home = st.radio("Janela:", list(janelas_home.keys()), horizontal=True, index=2, key="janela_home")
-    if janelas_home[janela_home] is not None:
-        df_janela = df_full[df_full["TIMESTAMP"] >= agora() - janelas_home[janela_home]]
-    else:
-        df_janela = df_full
-
+    st.subheader("Série temporal dos parâmetros de qualidade")
+    janela = st.radio(rotulo_da_janela, list(JANELAS), horizontal=True, index=2, key="janela_geral")
+    df_janela = recortar(df_vis, janela)
     if df_janela.empty:
-        st.info("Sem dados na janela selecionada.")
+        st.info("Sem leitura na janela selecionada.")
     else:
-        for chave in PARAMS_QUALIDADE:
-            fig = grafico_temporal(df_janela, chave)
-            if fig is not None:
-                # Estacoes ausentes na janela ganham legenda explicativa
-                presentes = set(df_janela.dropna(subset=[chave])["estacao"].unique())
-                ausentes = [e.nome for e in ESTACOES if e.nome not in presentes]
-                if ausentes:
-                    fig.add_annotation(
-                        text=f"Sem dados na janela: {', '.join(ausentes)}",
-                        xref="paper", yref="paper", x=0, y=1.08, showarrow=False,
-                        font=dict(size=11, color="#6c757d"),
-                        align="left",
-                    )
-                st.plotly_chart(fig, width="stretch")
-            else:
-                p = PARAMS_POR_CHAVE[chave]
-                st.info(f"Nenhuma das 3 estacoes registrou {p.rotulo} na janela selecionada.")
+        series_temporais(df_janela, PARAMS_QUALIDADE, ESTACOES)
 
 
 # =============================================================================
-# PAGINA: POR ESTACAO
+# PÁGINA: POR UMR
 # =============================================================================
 
-elif pagina == "Por Estacao":
-    st.title("Detalhamento por estacao")
-    nomes = [e.nome for e in ESTACOES]
-    sel = st.radio("Estacao:", nomes, horizontal=True)
-    est = next(e for e in ESTACOES if e.nome == sel)
-    df_est = df_full[df_full["codigo"] == est.codigo].copy()
+elif pagina == POR_UMR:
+    st.title("Detalhamento por UMR")
+    nome = st.radio("Unidade:", [e.nome for e in ESTACOES], horizontal=True)
+    est = next(e for e in ESTACOES if e.nome == nome)
+    situacao = situacoes[est.codigo]
+    df_est = df_vis[df_vis["codigo"] == est.codigo].drop(columns=["estacao", "codigo", "municipio", "operadora"])
+    comparacao = CLASSES[classe_de_comparacao(est.classe)].rotulo
 
-    meta = metadados.get(est.codigo, {})
-    col_a, col_b, col_c = st.columns([2, 1, 1])
-    with col_a:
-        st.subheader(est.nome)
-        st.caption(f"{est.municipio} · {est.operadora}")
-    with col_b:
-        st.metric("Modelo do datalogger", meta.get("modelo", "—"))
-    with col_c:
-        ult = df_est.dropna(subset=["TIMESTAMP"]).tail(1)
-        ts = ult["TIMESTAMP"].iloc[0] if len(ult) else pd.NaT
-        st.metric("Ultima telemetria", ts.strftime("%d/%m %H:%M") if pd.notna(ts) else "—")
+    aviso_de_coleta()
+    mostrar_alertas([est])
 
-    st.divider()
-
-    # KPIs - 6 parametros qualitativos
-    st.subheader("Ultima leitura - parametros de qualidade")
-    cols = st.columns(len(PARAMS_QUALIDADE))
-    for col, chave in zip(cols, PARAMS_QUALIDADE):
-        p = PARAMS_POR_CHAVE[chave]
-        sub = df_est.dropna(subset=[chave])
-        if sub.empty:
-            with col:
-                st.metric(p.rotulo, "—")
-                st.caption("sem dado")
-            continue
-        valor = sub.iloc[-1][chave]
-        status = status_classe_ii(chave, valor)
-        with col:
-            st.metric(f"{p.rotulo} ({p.unidade})" if p.unidade else p.rotulo, fmt_br(valor, 2))
-            cor = CORES_STATUS[status]
-            st.markdown(
-                f"<span style='color:{cor}; font-weight:600;'>● {status}</span>",
-                unsafe_allow_html=True,
-            )
-
-    st.divider()
-
-    # Filtro de janela
-    st.subheader("Serie temporal")
-    janelas = {
-        "Ultimas 24h": timedelta(days=1),
-        "Ultimos 3 dias": timedelta(days=3),
-        "Ultimos 7 dias": timedelta(days=7),
-        "Tudo": None,
-    }
-    janela_sel = st.radio("Janela:", list(janelas.keys()), horizontal=True, index=2)
-    if janelas[janela_sel] is not None:
-        df_plot = df_est[df_est["TIMESTAMP"] >= agora() - janelas[janela_sel]]
-    else:
-        df_plot = df_est
-
-    # Tabs: qualidade x auxiliares
-    aba_qual, aba_aux, aba_exced, aba_dados = st.tabs(
-        ["Qualidade da agua", "Meteorologia / operacional", "Excedencias Classe II", "Tabela bruta"]
-    )
-
-    with aba_qual:
-        for chave in PARAMS_QUALIDADE:
-            fig = grafico_temporal(df_plot, chave, estacao_nome=est.nome)
-            if fig is not None:
-                st.plotly_chart(fig, width="stretch")
-            else:
-                p = PARAMS_POR_CHAVE[chave]
-                st.info(f"Sem dados para {p.rotulo} na janela selecionada.")
-
-    with aba_aux:
-        for chave in PARAMS_AUX:
-            fig = grafico_temporal(df_plot, chave, estacao_nome=est.nome, incluir_banda=False)
-            if fig is not None:
-                st.plotly_chart(fig, width="stretch")
-            else:
-                p = PARAMS_POR_CHAVE[chave]
-                st.info(f"Sem dados para {p.rotulo} na janela selecionada.")
-
-    with aba_exced:
-        st.caption(
-            "Dados brutos sob controle primario de plausibilidade, sem validacao "
-            "laboratorial. Excedencia indicativa ao referencial da Resolucao CONAMA "
-            "357/2005 (Classe II) nao constitui enquadramento nem caracterizacao de "
-            "infracao."
+    col_nome, col_modelo, col_telemetria = st.columns([2, 1, 1])
+    with col_nome:
+        st.html(
+            f'<div class="discreto">Unidade de Monitoramento Remoto:</div><div class="umr-nome">{est.municipio}</div>'
+            f"{visual.selo_classe(est)}{visual.selo_nivel(situacao.nivel, est)}"
         )
-        registros = []
-        for chave in PARAMS_QUALIDADE:
-            p = PARAMS_POR_CHAVE[chave]
-            if p.limite_min is None and p.limite_max is None:
-                continue
-            sub = df_plot.dropna(subset=[chave])
-            if sub.empty:
-                continue
-            for _, row in sub.iterrows():
-                v = row[chave]
-                exc = False
-                tipo = ""
-                if p.limite_min is not None and v < p.limite_min:
-                    exc, tipo = True, f"abaixo do minimo ({p.limite_min})"
-                elif p.limite_max is not None and v > p.limite_max:
-                    exc, tipo = True, f"acima do maximo ({p.limite_max})"
-                if exc:
-                    registros.append({
-                        "Data/Hora": row["TIMESTAMP"],
-                        "Parametro": p.rotulo,
-                        "Valor": v,
-                        "Unidade": p.unidade,
-                        "Excedencia": tipo,
-                    })
-        if registros:
-            df_exc = pd.DataFrame(registros).sort_values("Data/Hora", ascending=False)
-            st.warning(f"**{len(df_exc)}** registro(s) fora do referencial Classe II na janela selecionada.")
-            st.dataframe(df_exc, width="stretch", hide_index=True)
-            csv = df_exc.to_csv(index=False).encode("utf-8-sig")
+    col_modelo.metric("Modelo do datalogger", carga["metadados"].get(est.codigo, {}).get("modelo") or "—")
+    telemetria = situacao.ultima_telemetria
+    col_telemetria.metric("Última telemetria", telemetria.strftime("%d/%m/%Y %H:%M") if telemetria is not None else "—")
+
+    st.subheader("Última leitura")
+    st.html(visual.leituras_atuais(est, situacao, filtrado_por_umr[est.codigo], instante))
+
+    st.divider()
+    st.subheader("Série temporal")
+    janela = st.radio(rotulo_da_janela, list(JANELAS), horizontal=True, index=2, key="janela_umr")
+    df_plot = recortar(df_est, janela)
+
+    if not df_est.empty:
+        inicio, fim = limites_do_periodo(df_est, janela)
+        resultados = [qualidade.conformidade(df_est, c, est.classe, inicio, fim) for c in PARAMS_COM_LIMITE]
+        resultados = [r for r in resultados if r is not None]
+        st.markdown(f"**Conformidade com a {comparacao} na janela**")
+        if resultados:
+            st.html(visual.quadro_conformidade(est, resultados))
+        else:
+            st.caption("O percentual aparece quando há leitura em pelo menos um quarto da janela.")
+
+    # Nomes curtos, para as quatro abas caberem na tela do celular.
+    aba_qualidade, aba_operacao, aba_excedencias, aba_tabela = st.tabs(
+        ["Qualidade", "Meteorologia", "Excedências", "Tabela"]
+    )
+    with aba_qualidade:
+        series_temporais(df_plot.assign(codigo=est.codigo), PARAMS_QUALIDADE, [est])
+        if filtro_ligado:
+            bruto = recortar(df_bruto[df_bruto["codigo"] == est.codigo], janela)
+            retiradas = {
+                PARAMS_POR_CHAVE[c].rotulo: int(bruto[c].notna().sum() - df_plot[c].notna().sum()) for c in PARAMS_QUALIDADE
+            }
+            texto = ", ".join(f"{rotulo} ({n})" for rotulo, n in retiradas.items() if n)
+            if texto:
+                st.caption(f"Leituras retiradas pelo filtro de picos na janela: {texto}.")
+    with aba_operacao:
+        series_temporais(df_plot.assign(codigo=est.codigo), PARAMS_AUX, [est])
+    with aba_excedencias:
+        st.caption(
+            "Dados sob controle primário de plausibilidade, sem validação laboratorial. Excedência indicativa ao "
+            f"referencial da Resolução CONAMA 357/2005 ({comparacao}) não constitui enquadramento nem caracterização "
+            "de infração."
+        )
+        exc = qualidade.excedencias(df_plot, est.classe)
+        if not df_plot[PARAMS_COM_LIMITE].notna().any(axis=None):
+            st.info("Sem leitura na janela selecionada.")
+        elif exc.empty:
+            st.info(f"Sem excedência ao referencial da {comparacao} na janela selecionada.")
+        else:
+            tabela = pd.DataFrame({
+                "Data e hora": exc["TIMESTAMP"],
+                "Parâmetro": exc["chave"].map(lambda c: PARAMS_POR_CHAVE[c].rotulo),
+                "Valor": exc["valor"],
+                "Unidade": exc["chave"].map(lambda c: PARAMS_POR_CHAVE[c].unidade),
+                f"Limite da {comparacao}": exc["sentido"] + " " + exc["limite"].map(visual.fmt_limite),
+                "Nível": exc["abaixo_da_minima"].map({True: "abaixo da Classe 3", False: "na Classe 3"}),
+            })
+            st.markdown(f"**{visual.fmt_br(len(tabela), 0)}** leitura(s) fora do referencial da {comparacao} na janela.")
+            st.dataframe(
+                tabela, width="stretch", hide_index=True,
+                column_config={
+                    "Data e hora": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm"), "Valor": coluna_numerica(),
+                },
+            )
             st.download_button(
-                "Baixar excedencias (CSV)",
-                data=csv,
-                file_name=f"excedencias_{est.codigo}_{janela_sel.replace(' ', '_').lower()}.csv",
+                "Baixar excedências (CSV)",
+                data=lambda: csv(tabela),
+                file_name=f"excedencias_{est.codigo}_{instante.strftime('%Y%m%d_%H%M')}.csv",
                 mime="text/csv",
             )
-        else:
-            st.success("Sem excedencias ao referencial Classe II na janela selecionada.")
-
-    with aba_dados:
-        st.dataframe(df_plot.sort_values("TIMESTAMP", ascending=False), width="stretch", hide_index=True)
-        csv = df_plot.to_csv(index=False).encode("utf-8-sig")
+    with aba_tabela:
+        st.dataframe(
+            df_plot.sort_values("TIMESTAMP", ascending=False), width="stretch", hide_index=True,
+            column_config=COLUNAS_DA_TABELA,
+        )
         st.download_button(
-            "Baixar dados completos (CSV)",
-            data=csv,
-            file_name=f"dados_{est.codigo}.csv",
+            "Baixar a tabela (CSV)",
+            data=lambda: csv(df_plot),
+            file_name=f"leituras_{est.codigo}_{instante.strftime('%Y%m%d_%H%M')}.csv",
             mime="text/csv",
         )
 
 
 # =============================================================================
-# PAGINA: COMPARATIVO
+# PÁGINA: COMPARATIVO
 # =============================================================================
 
-elif pagina == "Comparativo entre Estacoes":
-    st.title("Comparativo entre estacoes")
-    st.caption("Sobreposicao temporal das 3 estacoes para um parametro selecionado.")
+elif pagina == COMPARATIVO:
+    st.title("Comparativo entre UMR")
+    st.caption("Um parâmetro por vez, com as unidades que têm leitura no período escolhido.")
+    aviso_de_coleta()
 
-    rotulos = {p.chave: f"{p.rotulo}" + (f" ({p.unidade})" if p.unidade else "") for p in PARAMETROS}
-    chaves_disp = PARAMS_QUALIDADE + PARAMS_AUX
-    chave_sel = st.selectbox(
-        "Parametro:",
-        options=chaves_disp,
-        format_func=lambda c: rotulos[c],
-        index=0,
+    chave = st.selectbox(
+        "Parâmetro:",
+        options=PARAMS_QUALIDADE + PARAMS_AUX,
+        format_func=lambda c: PARAMS_POR_CHAVE[c].rotulo_unidade,
     )
+    janela = st.radio(rotulo_da_janela, list(JANELAS), horizontal=True, index=2, key="janela_comparativo")
+    df_plot = recortar(df_vis, janela)
 
-    janelas = {
-        "Ultimas 24h": timedelta(days=1),
-        "Ultimos 3 dias": timedelta(days=3),
-        "Ultimos 7 dias": timedelta(days=7),
-        "Tudo": None,
-    }
-    janela_sel = st.radio("Janela:", list(janelas.keys()), horizontal=True, index=2)
-    if janelas[janela_sel] is not None:
-        df_plot = df_full[df_full["TIMESTAMP"] >= agora() - janelas[janela_sel]]
-    else:
-        df_plot = df_full
-
-    p = PARAMS_POR_CHAVE[chave_sel]
-    incluir_banda = p.limite_min is not None or p.limite_max is not None
-    fig = grafico_temporal(df_plot, chave_sel, estacao_nome=None, incluir_banda=incluir_banda)
+    fig = visual.grafico_temporal(df_plot, chave, ESTACOES, altura=500)
     if fig is None:
-        st.info("Sem dados para o parametro/janela selecionados.")
+        st.info("Sem leitura do parâmetro na janela selecionada.")
     else:
-        fig.update_layout(height=500)
         st.plotly_chart(fig, width="stretch")
 
-    # Estatisticas comparativas
-    st.subheader("Estatisticas no periodo")
-    rows = []
+    st.subheader("Estatísticas no período")
+    linhas = []
     for est in ESTACOES:
-        sub = df_plot[df_plot["codigo"] == est.codigo].dropna(subset=[chave_sel])
-        if sub.empty:
-            rows.append({"Estacao": est.nome, "n": 0, "Min": None, "Max": None, "Media": None, "Mediana": None})
-        else:
-            rows.append({
-                "Estacao": est.nome,
-                "n": int(sub.shape[0]),
-                "Min": float(sub[chave_sel].min()),
-                "Max": float(sub[chave_sel].max()),
-                "Media": float(sub[chave_sel].mean()),
-                "Mediana": float(sub[chave_sel].median()),
-            })
-    df_stats = pd.DataFrame(rows)
-    st.dataframe(df_stats, width="stretch", hide_index=True)
+        valores = df_plot.loc[df_plot["codigo"] == est.codigo, chave].dropna()
+        resumo = valores.agg(["min", "max", "mean", "median"]) if len(valores) else {}
+        linhas.append({
+            "UMR": est.nome,
+            "Leituras": visual.fmt_br(len(valores), 0),
+            "Mínimo": visual.fmt_br(resumo.get("min")),
+            "Máximo": visual.fmt_br(resumo.get("max")),
+            "Média": visual.fmt_br(resumo.get("mean")),
+            "Mediana": visual.fmt_br(resumo.get("median")),
+        })
+    st.dataframe(pd.DataFrame(linhas), width="stretch", hide_index=True)
 
 
 # =============================================================================
-# PAGINA: SOBRE
+# PÁGINA: SOBRE
 # =============================================================================
 
-elif pagina == "Sobre":
+elif pagina == SOBRE:
     st.title("Sobre o painel")
-
     st.markdown(
         """
-        Este painel consolida em tempo real (intervalo de **5 minutos**) os dados de **3 sondas
-        multiparametro** instaladas na calha do rio Paraíba do Sul, em Resende, Volta Redonda e Paraíba do Sul,
-        em parceria entre o **Comite de Bacia Hidrografica do Medio Paraiba do Sul (CBH-MPS)** e concessionarias
-        de saneamento. Cada estacao e identificada pelo municipio; a estacao de tratamento de agua (ETA) mais
-        proxima serve apenas como referencia de localizacao.
+        O painel reúne, em intervalos de **5 minutos**, as leituras de **três sondas multiparâmetro** instaladas na calha
+        do rio Paraíba do Sul, em Resende, Volta Redonda e Paraíba do Sul, em parceria entre o **Comitê de Bacia
+        Hidrográfica do Médio Paraíba do Sul (CBH-MPS)** e os prestadores de saneamento dos três municípios. Cada Unidade
+        de Monitoramento Remoto (UMR) é identificada pelo município.
 
-        Os dados brutos sao gerados por dataloggers Campbell Scientific CR300 e transmitidos
-        via FTPS (FTP sobre TLS) para o servidor SIGA-AGEVAP.
-
-        ### Estacoes monitoradas
-        """
-    )
-    df_est = pd.DataFrame([
-        {"Codigo": e.codigo, "Estacao": e.nome, "Municipio": e.municipio, "Operadora": e.operadora}
-        for e in ESTACOES
-    ])
-    st.dataframe(df_est, width="stretch", hide_index=True)
-
-    st.divider()
-
-    st.subheader("Limites - CONAMA 357/2005, Art. 15 (aguas doces Classe II)")
-    df_lim = pd.DataFrame([
-        {
-            "Parametro": p.rotulo,
-            "Unidade": p.unidade or "—",
-            "Min": f"{p.limite_min:g}" if p.limite_min is not None else "—",
-            "Max": f"{p.limite_max:g}" if p.limite_max is not None else "—",
-            "Descricao": p.descricao,
-        }
-        for p in PARAMETROS
-        if p.chave in PARAMS_QUALIDADE
-    ])
-    st.dataframe(df_lim, width="stretch", hide_index=True)
-
-    st.markdown(
-        """
-        > **Nota.** A Resolucao CONAMA 357/2005 estabelece limites para aguas doces Classe II,
-        > destinadas, dentre outros usos, ao **abastecimento humano apos tratamento convencional**.
-        > Parametros sem limite numerico fixo na resolucao (Cond, ORP, Temperatura) sao exibidos
-        > como informativos e podem indicar tendencias antes que parametros regulados sejam excedidos.
+        As leituras são registradas por dataloggers Campbell Scientific CR300 e transmitidas ao servidor do SIGA-AGEVAP.
         """
     )
 
-    st.divider()
+    st.subheader("Unidades e classe do rio")
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "Código": e.codigo,
+                "Unidade": e.nome,
+                "Prestador de saneamento": e.operadora,
+                "Classe do rio": CLASSES[e.classe].rotulo,
+            }
+            for e in ESTACOES
+        ]),
+        width="stretch",
+        hide_index=True,
+    )
+    st.markdown(
+        """
+        Nas três unidades, o rio Paraíba do Sul é **Classe 2**: enquanto não há enquadramento aprovado, é a classe que a
+        Resolução CONAMA 357/2005 adota, em regra, para as águas doces (art. 42). São águas que podem ser destinadas ao
+        abastecimento humano após tratamento convencional, à proteção das comunidades aquáticas, à recreação de contato
+        primário, à irrigação e à pesca.
+
+        A proposta de enquadramento dos rios federais aprovada pelo CEIVAP (Deliberação nº 363/2026) ainda não está em
+        vigor. Ela mantém a Classe 2 em Resende e em Volta Redonda e lista como Classe Especial o trecho que passa por
+        Paraíba do Sul, em razão do Refúgio de Vida Silvestre Estadual do Médio Paraíba, com a discussão em aberto para a
+        etapa político-institucional.
+        """
+    )
+
+    st.subheader("Classes e limites da Resolução CONAMA 357/2005")
+
+    def faixa(chave: str, codigo: str) -> str:
+        minimo, maximo = limites_da_classe(chave, codigo)
+        if minimo is not None and maximo is not None:
+            return f"{visual.fmt_limite(minimo)} a {visual.fmt_limite(maximo)}"
+        if minimo is not None:
+            return f"no mínimo {visual.fmt_limite(minimo)}"
+        return f"até {visual.fmt_limite(maximo)}" if maximo is not None else "condições naturais"
+
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "Classe": c.rotulo,
+                "Abastecimento humano": c.abastecimento,
+                **{PARAMS_POR_CHAVE[k].rotulo_unidade: faixa(k, c.codigo) for k in PARAMS_COM_LIMITE},
+            }
+            for c in CLASSES.values()
+        ]),
+        width="stretch",
+        hide_index=True,
+    )
+    st.caption(
+        "A Classe 4 não se destina ao abastecimento humano. NTU equivale à unidade nefelométrica de turbidez (UNT) da "
+        "resolução. Temperatura, condutividade e potencial redox não têm limite por classe e são informativos."
+    )
+
+    st.subheader("Níveis de conformidade e alerta")
+    st.markdown(
+        """
+        O status de cada unidade usa a mediana de uma hora de leituras, a que termina na última recebida, para não mudar
+        com um valor isolado, e vale o parâmetro em pior nível. É um critério operacional do painel. A comparação considera
+        pH, oxigênio dissolvido e turbidez, os parâmetros da sonda com limite por classe; a resolução prevê também outros.
+
+        - **Dentro da Classe 2:** os parâmetros com leitura atendem aos limites.
+        - **Fora da Classe 2:** algum parâmetro não atende ao limite dela, mas ainda atende à Classe 3.
+        - **Alerta:** algum parâmetro está abaixo da Classe 3, a menos exigente que ainda admite abastecimento humano após
+          tratamento (art. 4º). O aviso fica no alto da Visão Geral e da página da unidade enquanto houver leitura recente
+          nessa condição. Interrupções de até 1 hora contam no mesmo episódio.
+        - **Sem leitura recente:** nenhuma leitura nas últimas 2 horas. Depois de uma pausa, o status volta com três
+          leituras.
+
+        O percentual de conformidade é a parcela das leituras do período que atende aos limites da classe. Ele aparece
+        quando há leitura em pelo menos um quarto da janela.
+        """
+    )
+
+    st.subheader("Filtro de picos isolados")
+    st.markdown(
+        """
+        O filtro retira a leitura que salta em relação às vizinhas e volta ao patamar em até 10 minutos, e a leitura feita
+        com a sonda fora da água. A subida que persiste por três leituras ou mais, como a causada por chuva, permanece. Em
+        período de turbidez agitada, picos curtos podem permanecer. Uma leitura nova que salta aparece depois de confirmada
+        pelas seguintes.
+
+        O filtro pode ser desligado na barra lateral. Os arquivos da seção Baixar dados, também na barra lateral, não passam
+        por ele: o ZIP traz os originais dos dataloggers, e o CSV consolidado, as leituras depois do controle de
+        plausibilidade.
+        """
+    )
+
+    st.subheader("Parâmetros monitorados")
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "Parâmetro": p.rotulo,
+                "Unidade": p.unidade or "—",
+                "Faixa de plausibilidade": p.faixa_plausivel or "—",
+                "Descrição": p.descricao,
+            }
+            for p in PARAMETROS
+        ]),
+        width="stretch",
+        height="content",
+        hide_index=True,
+    )
 
     st.subheader("Aviso de uso dos dados")
     st.markdown(
         """
-        Os dados exibidos são brutos: saem dos dataloggers a cada 5 minutos e passam apenas por um
-        controle primário de plausibilidade, sem validação laboratorial. Os valores podem oscilar e
-        ser atualizados ou revistos posteriormente.
+        Os dados exibidos saem dos dataloggers a cada 5 minutos e passam apenas por um controle primário de
+        plausibilidade e pelo filtro de picos isolados, sem validação laboratorial. Os valores podem oscilar e ser
+        atualizados ou revistos posteriormente.
 
-        A comparação com os limites da Resolução CONAMA 357/2005 para águas doces Classe II é
-        indicativa. Antes de qualquer uso normativo, verifique o enquadramento aplicável ao trecho
-        do rio. Excedência ao referencial não constitui enquadramento nem caracterização de infração.
+        A comparação com os limites da Resolução CONAMA 357/2005 é indicativa. Antes de qualquer uso normativo, verifique
+        o enquadramento aplicável ao trecho do rio. Excedência ao referencial não constitui enquadramento nem
+        caracterização de infração. O alerta trata da água do rio antes da captação e do tratamento, e não da água
+        distribuída à população.
         """
     )
-
     st.divider()
-    st.caption("CBH Medio Paraiba do Sul · GT SIGA · Dados: SIGA-AGEVAP")
+    st.caption("CBH Médio Paraíba do Sul · GT SIGA · Dados: SIGA-AGEVAP")
+
+recarga_automatica()

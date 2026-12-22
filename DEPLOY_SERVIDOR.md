@@ -10,8 +10,11 @@ CBH_Modimedio/
 ├── loader.py
 ├── ftp_client.py
 ├── parser.py
-├── stations.py
+├── qualidade.py
 ├── limites.py
+├── stations.py
+├── visual.py
+├── tempo.py
 ├── pyproject.toml
 ├── uv.lock
 ├── .env                 # credenciais FTP

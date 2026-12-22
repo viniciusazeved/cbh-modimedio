@@ -1,29 +1,53 @@
 """
-Limites para aguas doces de Classe II - Resolucao CONAMA 357/2005, Art. 15.
+Parâmetros monitorados pelas sondas e classes de água doce da Resolução CONAMA 357/2005.
 
-Apenas parametros monitorados pelas sondas multiparametro estao listados.
-Parametros sem limite explicito na CONAMA (Cond, ORP, Temp, etc.) sao
-exibidos como informativos.
+Limites conferidos no texto da resolução: art. 14 (Classe 1), art. 15 (Classe 2) e art. 16
+(Classe 3). A Classe Especial não tem limite numérico (art. 13: manter as condições naturais).
+Usos para abastecimento: art. 4º. Parâmetros sem limite na resolução (temperatura,
+condutividade e potencial redox) são informativos.
 """
+
+from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
+import pandas as pd
+
+
+# =============================================================================
+# PARÂMETROS
+# =============================================================================
 
 @dataclass(frozen=True)
 class Parametro:
-    chave: str           # nome da coluna no .dat
-    rotulo: str          # nome amigavel para exibicao
+    chave: str  # nome da coluna no .dat
+    rotulo: str  # nome para exibição
     unidade: str
-    limite_min: float | None    # CONAMA 357/2005 Classe II (None = sem limite)
-    limite_max: float | None
     descricao: str
-    cor_grafico: str = "#1f77b4"
-    # Faixa de plausibilidade fisica - valores fora indicam erro de
-    # calibracao ou sonda enviando lixo (sao mascarados como NaN no painel).
+    abreviado: str = ""  # para tabela estreita; vazio = usa o rótulo
+    # Faixa de plausibilidade física: valor fora dela não é medida válida e vira NaN.
     plausivel_min: float | None = None
     plausivel_max: float | None = None
-    # Se True, valor 0 literal eh tratado como "sem leitura" (sonda apagada).
+    # Se True, o valor 0 literal é tratado como sem leitura (sonda desligada).
     zero_invalido: bool = False
+
+    @property
+    def rotulo_unidade(self) -> str:
+        return f"{self.rotulo} ({self.unidade})" if self.unidade else self.rotulo
+
+    @property
+    def abreviado_unidade(self) -> str:
+        nome = self.abreviado or self.rotulo
+        return f"{nome} ({self.unidade})" if self.unidade else nome
+
+    @property
+    def faixa_plausivel(self) -> str:
+        """Faixa aceita no controle de plausibilidade, por extenso; vazio se o parâmetro não tem faixa."""
+        if self.plausivel_max is None:
+            return ""
+        maximo = f"{self.plausivel_max:,.0f}".replace(",", ".")
+        return f"{self.plausivel_min:,.0f} a {maximo}".replace(",", ".")
 
 
 PARAMETROS = [
@@ -31,178 +55,174 @@ PARAMETROS = [
         chave="pH",
         rotulo="pH",
         unidade="",
-        limite_min=6.0,
-        limite_max=9.0,
-        descricao="Potencial hidrogenionico. CONAMA 357: 6,0 - 9,0.",
-        cor_grafico="#9467bd",
+        descricao="Potencial hidrogeniônico.",
         plausivel_min=4.0,
         plausivel_max=11.0,
         zero_invalido=True,
     ),
     Parametro(
         chave="OD",
-        rotulo="Oxigenio Dissolvido",
+        rotulo="Oxigênio dissolvido",
+        abreviado="OD",
         unidade="mg/L",
-        limite_min=5.0,
-        limite_max=None,
-        descricao="OD nao inferior a 5 mg/L em qualquer amostra (CONAMA 357 Classe II).",
-        cor_grafico="#1f77b4",
+        descricao="Quantidade de oxigênio dissolvida na água.",
         plausivel_min=0.0,
-        plausivel_max=14.0,  # saturacao max em agua doce ~ 10-12 mg/L; >14 indica calibracao errada
+        plausivel_max=14.0,  # saturação em água doce fica em torno de 7 a 12 mg/L
         zero_invalido=True,
     ),
     Parametro(
         chave="Turb",
         rotulo="Turbidez",
         unidade="NTU",
-        limite_min=None,
-        limite_max=100.0,
-        descricao="Limite ate 100 UNT para Classe II (CONAMA 357).",
-        cor_grafico="#8c564b",
+        descricao="Turbidez em NTU, a mesma escala da UNT usada na resolução.",
         plausivel_min=0.0,
-        plausivel_max=4000.0,  # limite tipico de leitura de sonda
-        zero_invalido=False,
+        plausivel_max=4000.0,  # fim de escala típico das sondas
     ),
     Parametro(
         chave="Temp",
-        rotulo="Temperatura da agua",
-        unidade="C",
-        limite_min=None,
-        limite_max=None,
-        descricao="Sem limite numerico fixo na CONAMA 357 (apenas variacao em zona de mistura).",
-        cor_grafico="#d62728",
+        rotulo="Temperatura da água",
+        unidade="°C",
+        descricao="Informativa: sem limite numérico por classe na resolução.",
         plausivel_min=0.0,
         plausivel_max=50.0,
         zero_invalido=True,
     ),
     Parametro(
         chave="Cond",
-        rotulo="Condutividade Eletrica",
-        unidade="uS/cm",
-        limite_min=None,
-        limite_max=None,
-        descricao="Sem limite na CONAMA 357. Indicativo de solidos dissolvidos.",
-        cor_grafico="#17becf",
+        rotulo="Condutividade elétrica",
+        unidade="µS/cm",
+        descricao="Informativa: indica a quantidade de sais dissolvidos.",
         plausivel_min=0.0,
         plausivel_max=2000.0,
         zero_invalido=True,
     ),
     Parametro(
         chave="ORP",
-        rotulo="Potencial Redox",
+        rotulo="Potencial redox",
         unidade="mV",
-        limite_min=None,
-        limite_max=None,
-        descricao="Sem limite na CONAMA 357. Indicador de condicoes oxi-redutoras.",
-        cor_grafico="#7f7f7f",
+        descricao="Informativo: indica as condições de oxidação e redução da água (ORP).",
         plausivel_min=-1000.0,
         plausivel_max=1000.0,
-        zero_invalido=False,
     ),
     Parametro(
         chave="Prof",
         rotulo="Profundidade da sonda",
         unidade="m",
-        limite_min=None,
-        limite_max=None,
-        descricao="Profundidade medida pela sonda (nivel de imersao).",
-        cor_grafico="#2ca02c",
+        descricao="Profundidade de imersão medida pela sonda.",
     ),
     Parametro(
         chave="ChuvaTotal",
         rotulo="Precipitação",
         unidade="mm",
-        limite_min=None,
-        limite_max=None,
         descricao="Precipitação total em cada intervalo de 5 minutos.",
-        cor_grafico="#1f77b4",
     ),
     Parametro(
         chave="TempExt",
-        rotulo="Temperatura externa (ar)",
-        unidade="C",
-        limite_min=None,
-        limite_max=None,
-        descricao="Temperatura do ar registrada pelo sensor externo.",
-        cor_grafico="#ff7f0e",
+        rotulo="Temperatura do ar",
+        unidade="°C",
+        descricao="Temperatura do ar no sensor externo.",
+        plausivel_min=-10.0,
+        plausivel_max=50.0,
     ),
     Parametro(
         chave="UmidadeRelativa",
         rotulo="Umidade relativa do ar",
         unidade="%",
-        limite_min=None,
-        limite_max=None,
-        descricao="Umidade relativa do ar (variavel meteorologica).",
-        cor_grafico="#bcbd22",
+        descricao="Umidade relativa do ar, no mesmo sensor da temperatura do ar.",
+        plausivel_min=0.0,
+        plausivel_max=100.0,
     ),
     Parametro(
         chave="Alimentacao",
-        rotulo="Alimentacao da estacao",
+        rotulo="Alimentação do datalogger",
         unidade="V",
-        limite_min=11.0,
-        limite_max=15.0,
-        descricao="Tensao de alimentacao do datalogger - faixa operacional saudavel: 12-14 V.",
-        cor_grafico="#7f7f7f",
+        descricao="Tensão de alimentação do datalogger.",
     ),
 ]
 
 PARAMS_POR_CHAVE = {p.chave: p for p in PARAMETROS}
 
-# Parametros considerados "qualitativos da agua" (sao os que entram nas paginas principais)
+# Parâmetros medidos pela sonda na água
 PARAMS_QUALIDADE = ["pH", "OD", "Turb", "Temp", "Cond", "ORP"]
 
-# Parametros "auxiliares" (meteorologicos / operacionais)
+# Parâmetros com limite por classe na CONAMA 357/2005
+PARAMS_COM_LIMITE = ["pH", "OD", "Turb"]
+
+# Parâmetros meteorológicos e operacionais
 PARAMS_AUX = ["ChuvaTotal", "TempExt", "UmidadeRelativa", "Prof", "Alimentacao"]
 
 
-def status_classe_ii(chave: str, valor: float) -> str:
-    """Retorna 'conforme', 'nao conforme', 'suspeito', 'sem dado' ou 'sem limite'."""
-    if valor is None or (isinstance(valor, float) and (valor != valor)):  # NaN
-        return "sem dado"
-    p = PARAMS_POR_CHAVE.get(chave)
-    if p is None:
-        return "sem limite"
-    if not valor_plausivel(chave, valor):
-        return "suspeito"
-    if p.limite_min is None and p.limite_max is None:
-        return "sem limite"
-    if p.limite_min is not None and valor < p.limite_min:
-        return "nao conforme"
-    if p.limite_max is not None and valor > p.limite_max:
-        return "nao conforme"
-    return "conforme"
+# =============================================================================
+# CLASSES DE ÁGUA DOCE (CONAMA 357/2005)
+# =============================================================================
+
+@dataclass(frozen=True)
+class Classe:
+    codigo: str
+    rotulo: str
+    cor: str  # mesmas cores de classe do Observatório de Outorga do comitê
+    abastecimento: str  # tratamento para consumo humano previsto no art. 4º
+    limites: dict[str, tuple[float | None, float | None]] | None  # chave -> (mínimo, máximo)
 
 
-def valor_plausivel(chave: str, valor: float) -> bool:
-    """True se o valor cai dentro da faixa de plausibilidade fisica do parametro."""
-    if valor is None or (isinstance(valor, float) and (valor != valor)):
-        return False
-    p = PARAMS_POR_CHAVE.get(chave)
-    if p is None:
-        return True
-    if p.zero_invalido and valor == 0:
-        return False
-    if p.plausivel_min is not None and valor < p.plausivel_min:
-        return False
-    if p.plausivel_max is not None and valor > p.plausivel_max:
-        return False
-    return True
+CLASSES = {
+    "E": Classe("E", "Classe Especial", "#61399F", "com desinfecção", None),
+    "1": Classe("1", "Classe 1", "#4AA3E8", "após tratamento simplificado",
+                {"pH": (6.0, 9.0), "OD": (6.0, None), "Turb": (None, 40.0)}),
+    "2": Classe("2", "Classe 2", "#138369", "após tratamento convencional",
+                {"pH": (6.0, 9.0), "OD": (5.0, None), "Turb": (None, 100.0)}),
+    "3": Classe("3", "Classe 3", "#D9A700", "após tratamento convencional ou avançado",
+                {"pH": (6.0, 9.0), "OD": (4.0, None), "Turb": (None, 100.0)}),
+}
+
+# Condição padrão enquanto não há enquadramento aprovado (art. 42)
+CLASSE_PADRAO = "2"
+
+# Classe menos exigente que ainda admite abastecimento humano (art. 4º): base do alerta
+CLASSE_MINIMA_ABASTECIMENTO = "3"
 
 
-def mascarar_implausiveis(df):
-    """Substitui valores fisicamente implausiveis por NaN, coluna a coluna."""
-    import numpy as np
+def classe_de_comparacao(classe: str) -> str:
+    """Classe cujos limites numéricos servem à comparação: a do trecho ou, sem limite numérico, a padrão."""
+    return classe if CLASSES[classe].limites else CLASSE_PADRAO
+
+
+def limites_da_classe(chave: str, classe: str) -> tuple[float | None, float | None]:
+    """(mínimo, máximo) do parâmetro na classe; (None, None) se a resolução não fixa limite."""
+    return (CLASSES[classe].limites or {}).get(chave, (None, None))
+
+
+def fora_da_classe(valores: pd.Series, chave: str, classe: str) -> pd.Series:
+    """Máscara das leituras fora do limite da classe (NaN nunca conta como fora)."""
+    minimo, maximo = limites_da_classe(chave, classe)
+    fora = pd.Series(False, index=valores.index)
+    if minimo is not None:
+        fora |= valores < minimo
+    if maximo is not None:
+        fora |= valores > maximo
+    return fora
+
+
+# =============================================================================
+# CONTROLE DE PLAUSIBILIDADE
+# =============================================================================
+
+def mascarar_implausiveis(df: pd.DataFrame) -> pd.DataFrame:
+    """Substitui valores fisicamente implausíveis por NaN, coluna a coluna."""
     df = df.copy()
     for p in PARAMETROS:
         if p.chave not in df.columns:
             continue
         col = df[p.chave]
-        mask_invalido = col.isna()
+        invalido = col.isna()
         if p.zero_invalido:
-            mask_invalido = mask_invalido | (col == 0)
+            invalido |= col == 0
         if p.plausivel_min is not None:
-            mask_invalido = mask_invalido | (col < p.plausivel_min)
+            invalido |= col < p.plausivel_min
         if p.plausivel_max is not None:
-            mask_invalido = mask_invalido | (col > p.plausivel_max)
-        df.loc[mask_invalido, p.chave] = np.nan
+            invalido |= col > p.plausivel_max
+        df.loc[invalido, p.chave] = np.nan
+        if p.chave == "TempExt" and "UmidadeRelativa" in df.columns:
+            # Os dois vêm do mesmo sensor: sem temperatura válida, a umidade também não vale.
+            df.loc[invalido, "UmidadeRelativa"] = np.nan
     return df

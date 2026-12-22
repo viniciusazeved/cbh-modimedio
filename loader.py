@@ -1,10 +1,12 @@
 """
-Camada de carregamento integrada para o painel.
-Orquestra FTP -> parse -> dataframe consolidado, com cache do Streamlit.
+Camada de carregamento do painel.
+Orquestra FTP -> parser -> plausibilidade -> filtro de picos, com cache do Streamlit.
 """
 
 from __future__ import annotations
 
+import json
+import logging
 from pathlib import Path
 
 import geopandas as gpd
@@ -13,89 +15,122 @@ import streamlit as st
 
 import ftp_client
 import limites
+import qualidade
 from parser import ler_toa5, metadados_toa5
-from stations import ESTACOES, Estacao
+from stations import ESTACOES
+from tempo import agora
 
+logger = logging.getLogger(__name__)
 
 SHP_PATH = Path("SHP/MODIMEDIO UMRs.shp")
 SHP_RH3_PATH = Path("SHP/RH_III.shp")
+RIO_PATH = Path("SHP/rio_paraiba_do_sul.geojson")
+
+COLUNAS_NUMERICAS = [p.chave for p in limites.PARAMETROS]
+
+
+def _sem_leituras() -> pd.DataFrame:
+    """Tabela vazia com as colunas esperadas, para a unidade cujo arquivo não está disponível."""
+    colunas = {"TIMESTAMP": pd.Series(dtype="datetime64[ns]")}
+    colunas |= {c: pd.Series(dtype="float64") for c in COLUNAS_NUMERICAS}
+    return pd.DataFrame(colunas)
+
+
+def _ler_unidade(caminho: Path | None, coleta: pd.Timestamp) -> tuple[pd.DataFrame, dict]:
+    """Leituras e cabeçalho do .dat de uma unidade; sem arquivo, ou fora do formato, devolve a tabela vazia.
+
+    Fica de fora a linha com horário posterior à coleta (relógio do datalogger adiantado), que
+    esconderia o status atual, e a linha repetida.
+    """
+    if caminho is None:
+        return _sem_leituras(), {}
+    try:
+        cabecalho, leitura = metadados_toa5(caminho), ler_toa5(caminho)
+    except (StopIteration, ValueError, KeyError, OSError):
+        logger.exception("Arquivo %s fora do formato TOA5.", caminho.name)
+        return _sem_leituras(), {}
+    leitura = leitura[leitura["TIMESTAMP"] <= coleta].drop_duplicates("TIMESTAMP", keep="last")
+    ausentes = [c for c in COLUNAS_NUMERICAS if c not in leitura.columns]
+    return leitura.reindex(columns=[*leitura.columns, *ausentes]).reset_index(drop=True), cabecalho
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def carregar_dados_estacoes(_ttl_token: int = 0) -> tuple[pd.DataFrame, dict[str, dict]]:
+def carregar_dados_estacoes() -> dict:
     """
-    Baixa (com cache) os 3 .dat do FTP e devolve:
-      - df_long: dataframe longo com colunas [estacao, codigo, TIMESTAMP, parametro, valor]
-      - metadados: dict[codigo] -> metadados TOA5
+    Baixa os .dat do FTP, no máximo uma vez a cada 5 minutos, e devolve um dicionário com:
+      - dados: leituras das três unidades depois do controle de plausibilidade
+      - filtrado: a mesma tabela, sem os picos isolados
+      - metadados: dict[codigo] -> cabeçalho TOA5
+      - ao_vivo: False quando nenhum arquivo veio na coleta e valem as últimas cópias em disco
+      - coletado_em: horário desta coleta
+
+    A unidade cujo arquivo não veio usa a última cópia em disco, sem afetar as outras. A falha
+    de coleta também fica no cache por 5 minutos: o painel continua navegável, sem esperar o
+    tempo limite da conexão a cada clique.
     """
     arquivos = [e.arquivo_dat for e in ESTACOES]
-    paths = ftp_client.baixar_todas(arquivos, force=bool(_ttl_token))
+    try:
+        baixados = ftp_client.baixar_todas(arquivos)
+    except Exception:
+        logger.exception("A coleta no FTP do SIGA não respondeu; usando as cópias em disco, se houver.")
+        baixados = {}
+    caminhos = ftp_client.copias_em_disco(arquivos) | baixados
+    coleta = agora()
 
-    frames = []
-    metadados = {}
+    brutas, filtradas, metadados = [], [], {}
     for est in ESTACOES:
-        p = paths[est.arquivo_dat]
-        meta = metadados_toa5(p)
-        df = ler_toa5(p)
-        # Mascara valores fisicamente implausiveis (zeros literais, fora de faixa)
-        df = limites.mascarar_implausiveis(df)
+        leitura, metadados[est.codigo] = _ler_unidade(caminhos.get(est.arquivo_dat), coleta)
+        fora_dagua = qualidade.sonda_fora_dagua(leitura)
+        df = limites.mascarar_implausiveis(leitura)
         df["estacao"] = est.nome
         df["codigo"] = est.codigo
         df["municipio"] = est.municipio
         df["operadora"] = est.operadora
-        frames.append(df)
-        metadados[est.codigo] = meta
+        brutas.append(df)
+        filtradas.append(qualidade.filtrar(df, fora_dagua))
 
-    df_full = pd.concat(frames, ignore_index=True)
-    return df_full, metadados
+    return {
+        "dados": pd.concat(brutas, ignore_index=True),
+        "filtrado": pd.concat(filtradas, ignore_index=True),
+        "metadados": metadados,
+        "ao_vivo": bool(baixados),
+        "coletado_em": coleta,
+    }
 
 
-def diagnostico_operacional(df_full: pd.DataFrame) -> pd.DataFrame:
+def diagnostico_operacional(df_full: pd.DataFrame, df_filtrado: pd.DataFrame) -> pd.DataFrame:
     """
-    Para cada (estacao, parametro), retorna o intervalo real de leituras validas
-    apos mascaramento. Util para entender lacunas e calibracoes problematicas.
+    Para cada (unidade, parâmetro), o intervalo com leitura válida, a cobertura e quantas
+    leituras o filtro de picos retirou.
     """
-    rows = []
-    chaves_relev = ["pH", "OD", "Turb", "Temp", "Cond", "ORP"]
+    linhas = []
     for est in ESTACOES:
-        sub = df_full[df_full["codigo"] == est.codigo]
-        for chave in chaves_relev:
-            if chave not in sub.columns:
-                continue
-            valid = sub.dropna(subset=[chave])
-            n = len(valid)
-            if n == 0:
-                rows.append({
-                    "Estacao": est.nome,
-                    "Parametro": chave,
-                    "n_validos": 0,
-                    "Inicio": None,
-                    "Fim": None,
-                    "Cobertura_pct": 0.0,
-                })
-            else:
-                total = len(sub)
-                rows.append({
-                    "Estacao": est.nome,
-                    "Parametro": chave,
-                    "n_validos": int(n),
-                    "Inicio": valid["TIMESTAMP"].min(),
-                    "Fim": valid["TIMESTAMP"].max(),
-                    "Cobertura_pct": round(100 * n / total, 1) if total else 0.0,
-                })
-    return pd.DataFrame(rows)
+        bruto = df_full[df_full["codigo"] == est.codigo]
+        filtrado = df_filtrado[df_filtrado["codigo"] == est.codigo]
+        total = len(bruto)
+        for chave in limites.PARAMS_QUALIDADE:
+            validas = bruto.loc[bruto[chave].notna(), "TIMESTAMP"]
+            linhas.append({
+                "estacao": est.nome,
+                "parametro": limites.PARAMS_POR_CHAVE[chave].rotulo,
+                "n_validos": len(validas),
+                "inicio": validas.min() if len(validas) else None,
+                "fim": validas.max() if len(validas) else None,
+                "cobertura_pct": round(100 * len(validas) / total, 1) if total else 0.0,
+                "filtradas": int(bruto[chave].notna().sum() - filtrado[chave].notna().sum()),
+            })
+    return pd.DataFrame(linhas)
 
 
 def forcar_atualizacao() -> None:
-    """Limpa caches do streamlit e baixa de novo."""
+    """Descarta a coleta em cache; a próxima execução da página baixa os arquivos de novo."""
     carregar_dados_estacoes.clear()
 
 
 @st.cache_data(show_spinner=False)
 def carregar_pontos_geograficos() -> gpd.GeoDataFrame:
-    """Carrega o shapefile e reprojeta para WGS84."""
-    gdf = gpd.read_file(SHP_PATH)
-    gdf = gdf.to_crs(epsg=4326)
+    """Carrega o shapefile das UMR e reprojeta para WGS84."""
+    gdf = gpd.read_file(SHP_PATH).to_crs(epsg=4326)
     gdf["lon"] = gdf.geometry.x
     gdf["lat"] = gdf.geometry.y
     return gdf
@@ -103,38 +138,20 @@ def carregar_pontos_geograficos() -> gpd.GeoDataFrame:
 
 @st.cache_data(show_spinner=False)
 def carregar_limite_rh3() -> gpd.GeoDataFrame | None:
-    """Carrega o poligono da RH3 (Medio Paraiba do Sul) reprojetado para WGS84."""
+    """Carrega o polígono da RH-III (Médio Paraíba do Sul) reprojetado para WGS84."""
     if not SHP_RH3_PATH.exists():
         return None
-    gdf = gpd.read_file(SHP_RH3_PATH)
-    return gdf.to_crs(epsg=4326)
+    return gpd.read_file(SHP_RH3_PATH).to_crs(epsg=4326)
+
+
+@st.cache_data(show_spinner=False)
+def carregar_rio() -> dict:
+    """Eixo do rio Paraíba do Sul na RH-III, em GeoJSON."""
+    return json.loads(RIO_PATH.read_text(encoding="utf-8"))
 
 
 def pontos_com_estacoes() -> pd.DataFrame:
-    """Junta o shapefile com a config de estacoes pela referencia de localizacao (campo SITE)."""
+    """Coordenadas de cada UMR, pela referência de localização (campo SITE do shapefile)."""
     gdf = carregar_pontos_geograficos()
-    df_est = pd.DataFrame([
-        {
-            "codigo": e.codigo,
-            "nome": e.nome,
-            "site_shp": e.site_shp,
-            "municipio_cfg": e.municipio,
-            "operadora_cfg": e.operadora,
-            "cor": e.cor,
-        }
-        for e in ESTACOES
-    ])
-    out = df_est.merge(gdf[["SITE", "Municipio", "Concession", "lon", "lat"]],
-                       left_on="site_shp", right_on="SITE", how="left")
-    return out
-
-
-def ultima_leitura_por_estacao(df: pd.DataFrame, parametro: str) -> pd.DataFrame:
-    """Para cada estacao, retorna ultima leitura valida (nao-NaN) do parametro."""
-    if parametro not in df.columns:
-        return pd.DataFrame()
-    sub = df.dropna(subset=[parametro])
-    if sub.empty:
-        return pd.DataFrame()
-    idx = sub.groupby("codigo")["TIMESTAMP"].idxmax()
-    return sub.loc[idx, ["codigo", "estacao", "TIMESTAMP", parametro]].reset_index(drop=True)
+    df_est = pd.DataFrame([{"codigo": e.codigo, "SITE": e.site_shp} for e in ESTACOES])
+    return df_est.merge(gdf[["SITE", "lon", "lat"]], on="SITE", how="left")

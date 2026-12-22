@@ -2,14 +2,17 @@
 Cliente FTPS explicito (FTP_TLS) para baixar os arquivos .dat das 3 estacoes.
 
 Le credenciais de st.secrets (Streamlit Cloud) ou de variaveis de ambiente / .env (local).
-Cache em disco com TTL para nao bater no FTP a cada rerun do Streamlit.
+Quem evita bater no FTP a cada rerun e o cache do loader (5 min); a copia em disco fica para
+quando o servidor nao responde.
 """
 
 from __future__ import annotations
 
+import ftplib
+import logging
 import os
 import ssl
-import time
+import threading
 from ftplib import FTP_TLS
 from pathlib import Path
 
@@ -17,11 +20,13 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
 
 CACHE_DIR = Path("data/cache")
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-DEFAULT_TTL_SECONDS = 5 * 60  # 5 min: dado novo a cada 5 min na estacao
+TIMEOUT_CONEXAO = 10  # s: servidor fora do ar nao pode segurar a abertura do painel
+TIMEOUT_TRANSFERENCIA = 30  # s
 
 
 def _cred(chave: str, default: str = "") -> str:
@@ -45,65 +50,62 @@ def _build_ftp() -> FTP_TLS:
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
 
-    ftp = FTP_TLS(context=ctx, timeout=30)
-    ftp.connect(host, port)
+    ftp = FTP_TLS(context=ctx, timeout=TIMEOUT_TRANSFERENCIA)
+    ftp.connect(host, port, timeout=TIMEOUT_CONEXAO)
+    ftp.timeout = TIMEOUT_TRANSFERENCIA
+    ftp.sock.settimeout(TIMEOUT_TRANSFERENCIA)
     ftp.login(user, pwd)
     ftp.prot_p()
     return ftp
 
 
-def baixar_arquivo(nome_arquivo: str, ttl: int = DEFAULT_TTL_SECONDS, force: bool = False) -> Path:
-    """Baixa nome_arquivo do diretorio remoto. Reusa cache em disco se ainda fresco."""
-    remote_dir = _cred("FTP_REMOTE_DIR", "/upload")
-    destino = CACHE_DIR / nome_arquivo
+def _tem_cabecalho_toa5(caminho: Path) -> bool:
+    """As quatro linhas de cabecalho do TOA5 estao no arquivo."""
+    with open(caminho, "rb") as f:
+        linhas = [f.readline() for _ in range(4)]
+    return linhas[0].startswith(b'"TOA5"') and linhas[3].endswith(b"\n")
 
-    if not force and destino.exists():
-        idade = time.time() - destino.stat().st_mtime
-        if idade < ttl:
-            return destino
 
-    ftp = _build_ftp()
+def _gravar(ftp: FTP_TLS, nome: str, destino: Path) -> None:
+    """Baixa para um arquivo parcial e so entao substitui a copia anterior, se o formato conferir."""
+    # Nome proprio de cada sessao: duas coletas ao mesmo tempo nao escrevem no mesmo parcial.
+    parcial = destino.with_name(f"{destino.name}.{threading.get_ident()}.parcial")
     try:
-        ftp.cwd(remote_dir)
-        with open(destino, "wb") as f:
-            ftp.retrbinary(f"RETR {nome_arquivo}", f.write)
+        with open(parcial, "wb") as f:
+            ftp.retrbinary(f"RETR {nome}", f.write)
+        if not _tem_cabecalho_toa5(parcial):
+            raise ValueError(f"{nome}: arquivo recebido sem o cabecalho TOA5")
+        os.replace(parcial, destino)
     finally:
-        try:
-            ftp.quit()
-        except Exception:
-            ftp.close()
-    return destino
+        parcial.unlink(missing_ok=True)
 
 
-def baixar_todas(arquivos: list[str], ttl: int = DEFAULT_TTL_SECONDS, force: bool = False) -> dict[str, Path]:
-    """Baixa varios arquivos reusando a mesma conexao."""
-    remote_dir = _cred("FTP_REMOTE_DIR", "/upload")
+def copias_em_disco(arquivos: list[str]) -> dict[str, Path]:
+    """Ultimas copias baixadas, de qualquer idade, para quando o servidor nao responde."""
+    return {nome: CACHE_DIR / nome for nome in arquivos if (CACHE_DIR / nome).exists()}
+
+
+def baixar_todas(arquivos: list[str]) -> dict[str, Path]:
+    """Baixa os arquivos numa conexao so e devolve os que vieram.
+
+    O arquivo ausente ou fora do formato fica de fora e nao impede os demais. Falha de conexao,
+    de login ou de tempo limite interrompe a coleta e sobe para quem chamou.
+    """
     resultado: dict[str, Path] = {}
-
-    # checa cache antes de abrir conexao
-    pendentes = []
-    for nome in arquivos:
-        destino = CACHE_DIR / nome
-        if not force and destino.exists() and (time.time() - destino.stat().st_mtime) < ttl:
-            resultado[nome] = destino
-        else:
-            pendentes.append(nome)
-
-    if not pendentes:
-        return resultado
-
     ftp = _build_ftp()
     try:
-        ftp.cwd(remote_dir)
-        for nome in pendentes:
+        ftp.cwd(_cred("FTP_REMOTE_DIR", "/upload"))
+        for nome in arquivos:
             destino = CACHE_DIR / nome
-            with open(destino, "wb") as f:
-                ftp.retrbinary(f"RETR {nome}", f.write)
+            try:
+                _gravar(ftp, nome, destino)
+            except (ftplib.error_perm, ftplib.error_temp, ValueError) as erro:
+                logger.warning("Arquivo %s nao atualizado nesta coleta: %s", nome, erro)
+                continue
             resultado[nome] = destino
     finally:
         try:
             ftp.quit()
         except Exception:
             ftp.close()
-
     return resultado
